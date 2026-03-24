@@ -1141,11 +1141,29 @@ class UnifiedPocketTTS:
                 kv_slice = self._kv_views[i][:, :, pos, :, :].astype(np.float32).copy()
                 cache_state["cache"][:, :, pos, :, :] = torch.from_numpy(kv_slice)
 
+    def _warmup_graph(self):
+        """Run a dummy step to trigger MPSGraph JIT compilation.
+
+        Without this, the first real step takes ~460ms for compilation.
+        After warmup, each step takes ~7ms.
+        """
+        dummy_x = np.zeros((1, 1, FLOW_D_INPUT), dtype=self._np_dtype)
+        dummy_noise = np.zeros((1, FLOW_D_INPUT), dtype=self._np_dtype)
+        self.step_zerocopy(dummy_x, dummy_noise, 0)
+        self.reset()  # Clear the dummy KV write
+
     def patch_model(self):
         """Monkey-patch the model's forward method to use Metal acceleration."""
         import torch
         flm = self.model.flow_lm
         self._original_forward = flm.forward
+        self._metal_needs_sync = True
+        self._metal_position = 0
+
+        # Warmup: trigger MPSGraph JIT compilation now, not on first chunk
+        if not hasattr(self, '_graph_warmed_up') or not self._graph_warmed_up:
+            self._warmup_graph()
+            self._graph_warmed_up = True
 
         engine = self
 
